@@ -20,7 +20,7 @@
 #
 #     https://www.nipreps.org/community/licensing/
 #
-"""GEM's forward model against today's formulation, on Sherbrooke's data (#779, Test 1).
+"""GEM's forward model against today's formulation, on Sherbrooke's data (#779).
 
 Each draw injects head motion and eddy currents into DIPY's Sherbrooke 3-shell data, with
 the sizes of the phantom's end-to-end test: every diffusion-weighted volume moved by 2° and
@@ -40,9 +40,16 @@ Steps (each resumable):
     from each version's source tree (``PYTHONPATH``). Each run keeps its estimates
     (``estimates.npz``), its scores (``scores.json``), its log and its time; its images
     are deleted.
+    With ``--head-motion true`` (Tests 2 and 3), each run skips the head-motion step: the
+    copy's head motion is set to the truth, and the command line's GEM passes run from it
+    (``gem-only``, in the version's tree). Its folder is ``true-<version>-<repeat>``.
 ``summary``
     The pilot's run-to-run spread and paired differences, and the number of draws the
     working hypothesis sets: N = (1.96 SD(d) / 0.01)², between 10 and 30.
+``compare``
+    The paired differences between two sets of runs (``--runs A B``, folder names such as
+    ``forward-1`` and ``today-1``) over the draws both have: each score's mean, the mean
+    difference A - B with its 95% interval (t distribution), and how often A is worse.
 
 Example (the pilot)::
 
@@ -224,23 +231,72 @@ def _version(tree: Path) -> str:
     ).stdout.strip()
 
 
-def _task(work: Path, seed: int, name: str, tree: Path, repeat: int, cpus: str) -> None:
-    """One run of the command line on one copy, scored and compacted."""
-    from nifreeze.data import dmri
-
-    folder = work / f"draw-{seed:02d}" / f"{name}-{repeat}"
-    if (folder / "scores.json").exists():
-        return
-    shutil.rmtree(folder, ignore_errors=True)
-    output = folder / "output"
-    output.mkdir(parents=True)
-    command = [
-        *("taskset", "-c", cpus, "/usr/bin/time", "-v", sys.executable, "-m", "nifreeze.cli.run"),
+def _arguments(work: Path, seed: int, output: Path) -> list[str]:
+    """The command line's arguments for one copy."""
+    return [
         str(work / f"draw-{seed:02d}" / "copy.h5"),
         *("--brainmask", str(work / "brainmask.nii.gz"), "--phase-encoding", PHASE_ENCODING),
         *("--seed", str(SEED), "--n-jobs", str(THREADS), "--omp-nthreads", str(THREADS)),
         *("--write-hdf5", "--output-dir", str(output)),
     ]
+
+
+def gem_only(work: Path, seed: int, output: Path) -> None:
+    """The command line's GEM passes from the true head motion (no head-motion step).
+
+    It runs in the version's tree, as ``nifreeze.cli.run.main`` does after its head-motion
+    estimators, and keeps the estimates (``estimates.npz`` in ``output``).
+    """
+    from nifreeze.cli.parser import parse_args
+    from nifreeze.cli.run import gem_passes
+    from nifreeze.data import load
+    from nifreeze.estimator import GEM_NAME, Estimator
+
+    args, extra_kwargs, _, model_kwargs = parse_args(_arguments(work, seed, output))
+    dataset = load(args.input_file, brainmask_file=args.brainmask, **extra_kwargs)
+    dataset.phase_encoding = args.phase_encoding
+    dataset.motion = np.array(np.load(work / f"draw-{seed:02d}" / "truth.npz")["motion"])
+    estimator = None
+    for _ in range(gem_passes(args.gem_passes, dataset)):
+        estimator = Estimator(
+            args.eddy_model,
+            prev=estimator,
+            single_fit=args.eddy_single_fit,
+            model_kwargs=model_kwargs,
+            estimates="eddy",
+            backend=GEM_NAME,
+        )
+    assert estimator is not None
+    estimator.run(
+        dataset,
+        align_kwargs=None if args.align_config is None else {"align_config": args.align_config},
+        omp_nthreads=args.nthreads,
+        n_jobs=args.n_jobs,
+        debug_dir=args.debug_dir,
+        instant_update=args.instant_update,
+        seed=args.seed,
+    )
+    np.savez(output / "estimates.npz", motion=dataset.motion, eddy=dataset.eddy)
+
+
+def _task(work: Path, seed: int, name: str, tree: Path, repeat: int, cpus: str, head: str) -> None:
+    """One run on one copy, scored and compacted."""
+    from nifreeze.data import dmri
+
+    true_motion = head == "true"
+    label = f"true-{name}" if true_motion else name
+    folder = work / f"draw-{seed:02d}" / f"{label}-{repeat}"
+    if (folder / "scores.json").exists():
+        return
+    shutil.rmtree(folder, ignore_errors=True)
+    output = folder / "output"
+    output.mkdir(parents=True)
+    prefix = ["taskset", "-c", cpus, "/usr/bin/time", "-v", sys.executable]
+    if true_motion:
+        command = [*prefix, __file__, "gem-only", "--work", str(work), "--draws", str(seed)]
+        command += ["--output", str(output)]
+    else:
+        command = [*prefix, "-m", "nifreeze.cli.run", *_arguments(work, seed, output)]
     env = os.environ | {"PYTHONPATH": str(tree / "src")}
     began = time.monotonic()
     with (folder / "cli.log").open("w") as stream:
@@ -249,13 +305,19 @@ def _task(work: Path, seed: int, name: str, tree: Path, repeat: int, cpus: str) 
     rss = re.search(
         r"Maximum resident set size \(kbytes\): (\d+)", (folder / "cli.log").read_text()
     )
-    dataset = dmri.DWI.from_filename(next(output.glob("*.h5")))
-    assert dataset.motion is not None and dataset.eddy is not None
-    np.savez(folder / "estimates.npz", motion=dataset.motion, eddy=dataset.eddy)
-    scores = score(work, seed, np.asarray(dataset.motion), np.asarray(dataset.eddy))
+    if true_motion:
+        estimates = np.load(output / "estimates.npz")
+        motion, eddy = estimates["motion"], estimates["eddy"]
+    else:
+        dataset = dmri.DWI.from_filename(next(output.glob("*.h5")))
+        assert dataset.motion is not None and dataset.eddy is not None
+        motion, eddy = np.asarray(dataset.motion), np.asarray(dataset.eddy)
+    np.savez(folder / "estimates.npz", motion=motion, eddy=eddy)
+    scores = score(work, seed, motion, eddy)
     scores["run"] = {
         "draw": seed,
         "version": name,
+        "head_motion": head,
         "commit": _version(tree),
         "repeat": repeat,
         "seconds": seconds,
@@ -266,12 +328,12 @@ def _task(work: Path, seed: int, name: str, tree: Path, repeat: int, cpus: str) 
     (folder / "scores.json").write_text(json.dumps(scores, indent=1))
     eddy = scores["eddy_currents"]["all"]
     log(
-        f"done draw {seed} {name}-{repeat}: eddy median {eddy['median']:.3f} p95 "
+        f"done draw {seed} {label}-{repeat}: eddy median {eddy['median']:.3f} p95 "
         f"{eddy['p95']:.3f} mm, {seconds / 60:.1f} min"
     )
 
 
-def run(work: Path, draws: list[int], versions: dict[str, Path], repeats: int) -> None:
+def run(work: Path, draws: list[int], versions: dict[str, Path], repeats: int, head: str) -> None:
     """Every run not done yet, one per slot at a time, each version alternating."""
     tasks: queue.Queue = queue.Queue()
     for repeat in range(1, repeats + 1):
@@ -279,7 +341,7 @@ def run(work: Path, draws: list[int], versions: dict[str, Path], repeats: int) -
             for name, tree in versions.items():
                 tasks.put((seed, name, tree, repeat))
     log(
-        f"{tasks.qsize()} runs; versions "
+        f"{tasks.qsize()} runs, head motion {head}; versions "
         + ", ".join(f"{n} {_version(t)}" for n, t in versions.items())
     )
     failures = []
@@ -291,7 +353,7 @@ def run(work: Path, draws: list[int], versions: dict[str, Path], repeats: int) -
             except queue.Empty:
                 return
             try:
-                _task(work, seed, name, tree, repeat, cpus)
+                _task(work, seed, name, tree, repeat, cpus, head)
             except Exception as exc:  # keep the other runs going; report at the end
                 failures.append((seed, name, repeat, repr(exc)))
                 log(f"FAILED draw {seed} {name}-{repeat}: {exc!r}")
@@ -333,21 +395,77 @@ def summary(work: Path) -> dict:
     return result
 
 
+SCORES = ("eddy_currents", "whole", "head_motion")
+"""The scores ``compare`` reports, each as its median and 95th percentile."""
+
+
+def compare(work: Path, first: str, second: str) -> dict:
+    """The paired differences ``first - second`` over the draws both sets of runs have."""
+    from scipy import stats
+
+    pairs = []
+    for folder in sorted(work.glob("draw-*")):
+        a, b = folder / first / "scores.json", folder / second / "scores.json"
+        if a.exists() and b.exists():
+            pairs.append((json.loads(a.read_text()), json.loads(b.read_text())))
+    n = len(pairs)
+    rows = {}
+    keys = [(s, q, None) for s in SCORES for q in ("median", "p95")]
+    shells = sorted(pairs[0][0]["eddy_currents"]["shells"], key=float) if pairs else []
+    keys += [("eddy_currents", "median", shell) for shell in shells]
+    for key in keys:
+        name, stat, shell = key
+
+        def value(scores, name=name, stat=stat, shell=shell):
+            part = scores[name]["all"] if shell is None else scores[name]["shells"][shell]
+            return part[stat]
+
+        a = np.array([value(x) for x, _ in pairs])
+        b = np.array([value(y) for _, y in pairs])
+        d = a - b
+        half = stats.t.ppf(0.975, n - 1) * d.std(ddof=1) / np.sqrt(n) if n > 1 else np.nan
+        label = f"{name} {stat}" + ("" if shell is None else f" b={shell}")
+        rows[label] = {
+            first: float(a.mean()),
+            second: float(b.mean()),
+            "d": float(d.mean()),
+            "low": float(d.mean() - half),
+            "high": float(d.mean() + half),
+            "sd": float(d.std(ddof=1)) if n > 1 else None,
+            "worse": int(np.sum(d > 0)),
+            "n": n,
+        }
+        print(
+            f"{label:30s} n {n}  {first} {a.mean():.3f}  {second} {b.mean():.3f}  "
+            f"d {d.mean():+.4f}  95% [{d.mean() - half:+.4f}, {d.mean() + half:+.4f}]  "
+            f"{first} worse in {np.sum(d > 0)}/{n}"
+        )
+    (work / f"compare-{first}-{second}.json").write_text(json.dumps(rows, indent=1))
+    return rows
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("step", choices=("prepare", "run", "summary"))
+    parser.add_argument("step", choices=("prepare", "run", "summary", "compare", "gem-only"))
     parser.add_argument("--work", type=Path, required=True)
     parser.add_argument("--draws", type=int, nargs="+", default=[0, 1])
     parser.add_argument("--repeats", type=int, default=1)
     parser.add_argument(
         "--version", action="append", default=[], help="name=source tree (e.g. today=...)"
     )
+    parser.add_argument("--head-motion", choices=("estimated", "true"), default="estimated")
+    parser.add_argument("--runs", nargs=2, metavar=("A", "B"), help="compare: A - B")
+    parser.add_argument("--output", type=Path, help="gem-only: the run's output folder")
     args = parser.parse_args(argv)
     if args.step == "prepare":
         prepare(args.work, args.draws)
     elif args.step == "run":
         versions = {name: Path(tree) for name, tree in (v.split("=", 1) for v in args.version)}
-        run(args.work, args.draws, versions, args.repeats)
+        run(args.work, args.draws, versions, args.repeats, args.head_motion)
+    elif args.step == "compare":
+        compare(args.work, *args.runs)
+    elif args.step == "gem-only":
+        gem_only(args.work, args.draws[0], args.output)
     else:
         summary(args.work)
 
