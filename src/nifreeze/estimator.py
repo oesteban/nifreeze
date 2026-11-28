@@ -456,7 +456,15 @@ class Estimator:
                 )
                 pbar.update()
 
-        fit.fit(getattr(dataset, "gradients", None))
+        gradients = getattr(dataset, "gradients", None)
+        if gradients is not None and motion is not None:
+            # Experiment (#779): the field from each b-vector rotated into the head
+            from nifreeze.data.dmri.utils import realign_bvecs
+
+            gradients = np.array(gradients, dtype=float)
+            for i in range(len(gradients)):
+                gradients[i, :3] = realign_bvecs(gradients[i, :3], np.asarray(motion[i]))
+        fit.fit(gradients)
         for index, (head_motion, field) in fit.mappings().items():
             dataset.set_estimates(index, motion=head_motion, **{self._estimates: field})
             if view is not None:
