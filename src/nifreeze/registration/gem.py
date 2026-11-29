@@ -107,6 +107,7 @@ STAGE_KEYS = {
     "sampling",
     "sampling_percentage",
     "samples",
+    "smoothing_sigma",
     "shrink_factor",
     "iterations",
 }
@@ -206,9 +207,9 @@ def get_settings(align_config: Mapping[str, Any] | str | PathLike | None = None)
     >>> [stage["metric"] for stage in get_settings()["stages"]]
     ['mattes', 'correlation']
 
-    >>> get_settings({"stages": [{"metric": "mattes", "smoothing_sigma": 1.0}]})
+    >>> get_settings({"stages": [{"metric": "mattes", "learning_rate": 1.0}]})
     Traceback (most recent call last):
-    ValueError: Unknown GEM settings: ['smoothing_sigma']
+    ValueError: Unknown GEM settings: ['learning_rate']
 
     >>> from nifreeze.registration.base import RIGID
     >>> get_settings(RIGID)
@@ -711,11 +712,18 @@ def _itk_image(values: np.ndarray, spacing: np.ndarray, origin: np.ndarray) -> A
     return image
 
 
-def _stage_image(image: Any, shrink: int) -> Any:
-    """An image shrunk as a stage sets."""
+def _stage_image(image: Any, sigma: float, shrink: int) -> Any:
+    """An image smoothed (``sigma`` in voxels) and shrunk as a stage sets, as today's GEM."""
     import itk
 
     kind = type(image)
+    if sigma > 0:
+        smoother = itk.DiscreteGaussianImageFilter[kind, kind].New(
+            image, Variance=sigma**2, UseImageSpacing=False, MaximumError=0.01
+        )
+        smoother.Update()
+        image = smoother.GetOutput()
+        image.DisconnectPipeline()
     if shrink > 1:
         shrinker = itk.ShrinkImageFilter[kind, kind].New(image, ShrinkFactors=shrink)
         shrinker.Update()
@@ -744,9 +752,10 @@ class _Metric:
         import itk
 
         self.arrays = arrays
+        sigma = float(stage.get("smoothing_sigma", 0.0))
         shrink = int(stage.get("shrink_factor", 1))
         fixed, moving = (
-            _stage_image(_itk_image(values, spacing, origin), shrink) for values in arrays
+            _stage_image(_itk_image(values, spacing, origin), sigma, shrink) for values in arrays
         )
         kind = type(fixed)
         if stage["metric"] == "mattes":
@@ -956,7 +965,6 @@ class GEM:
         ):
             raise ValueError(GRID_ERROR_MSG.format(index=index))
 
-        sample = _bspline_smooth(sample)
         window = None
         if self.clip in CLIPPING:
             try:
@@ -1035,7 +1043,10 @@ class GEM:
             chosen = np.linspace(0, len(points) - 1, count).round().astype(int)
         else:
             chosen = np.sort(rng.choice(len(points), count, replace=False))
-        return points[chosen]
+        # Experiment (#779): as today's GEM and ITK's samplers, each point moves at random
+        # within its (shrunk) voxel
+        jitter = rng.uniform(-0.5, 0.5, size=(count, 3)) * shrink * spacing
+        return points[chosen] + jitter
 
     def _problem(
         self,
@@ -1055,7 +1066,7 @@ class GEM:
         origin = np.array([part.start for part in box]) * spacing
 
         points = itk.PointSet[itk.F, 3].New()
-        for n, point in enumerate(self._points(stage, number, self._union())):
+        for n, point in enumerate(self._points(stage, number, self._grid[1])):
             points.SetPoint(n, itk.Point[itk.F, 3](point.tolist()))
         evaluators = [
             _Metric(stage, (self._samples[index], self._targets[index]), spacing, origin, points)
